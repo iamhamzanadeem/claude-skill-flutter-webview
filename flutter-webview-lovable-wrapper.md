@@ -483,40 +483,102 @@ useEffect(() => {
 
 ## Camera & File Upload in WebView
 
-Android WebView blocks `<input type="file">` and `navigator.mediaDevices.getUserMedia` by default. File pickers and camera captures silently do nothing without this fix.
+Android WebView silently ignores all `<input type="file">` clicks without `setOnShowFileSelector`. No error is thrown — the picker simply never opens.
+
+`pubspec.yaml`:
+```yaml
+image_picker: ^1.x    # camera + gallery (cannot pick PDFs)
+file_picker: ^8.x     # file system picker (PDFs + documents, cannot open camera)
+# Use BOTH if web app accepts both images and PDFs
+```
 
 `AndroidManifest.xml`:
 ```xml
 <uses-permission android:name="android.permission.CAMERA"/>
+<!-- Storage permissions NOT needed — image_picker and file_picker use SAF (content:// URIs) -->
 ```
 
-**Enable file chooser and camera in WebView:**
+**Register the file selector callback on `AndroidWebViewController`:**
+
 ```dart
-// AndroidWebViewController setup
-await androidController.setOnShowFileSelector((params) async {
-  // Use file_picker or image_picker package
-  final result = await FilePicker.platform.pickFiles(
-    type: params.acceptTypes.contains('image/*') ? FileType.image : FileType.any,
-    allowMultiple: params.mode == FileSelectorMode.openMultiple,
+await androidController.setOnShowFileSelector(
+  (FileSelectorParams params) async {
+    return await _handleFileSelection(params);
+  },
+);
+```
+
+**If the web input uses `capture="environment"` or accepts both images and PDFs, use a bottom sheet to let the user choose the source:**
+
+```dart
+enum _FileSource { camera, gallery, file }
+
+Future<List<String>> _handleFileSelection(FileSelectorParams params) async {
+  final bool acceptsImages = params.acceptTypes.any(
+    (String t) => t.startsWith('image/') || t == 'image/*',
   );
-  if (result == null) return [];
-  return result.files
-    .where((f) => f.path != null)
-    .map((f) => Uri.file(f.path!))
-    .toList();
-});
+
+  final _FileSource? source = await showModalBottomSheet<_FileSource>(
+    context: context,
+    builder: (ctx) => SafeArea(
+      child: Wrap(children: [
+        if (acceptsImages) ...[
+          ListTile(
+            leading: const Icon(Icons.camera_alt),
+            title: const Text('Take Photo'),
+            onTap: () => Navigator.pop(ctx, _FileSource.camera),
+          ),
+          ListTile(
+            leading: const Icon(Icons.photo_library),
+            title: const Text('Choose from Gallery'),
+            onTap: () => Navigator.pop(ctx, _FileSource.gallery),
+          ),
+        ],
+        ListTile(
+          leading: const Icon(Icons.folder_open),
+          title: const Text('Choose File'),
+          onTap: () => Navigator.pop(ctx, _FileSource.file),
+        ),
+      ]),
+    ),
+  );
+
+  if (source == null) return [];  // user dismissed
+
+  switch (source) {
+    case _FileSource.camera:
+      final status = await Permission.camera.request();
+      if (!status.isGranted) return [];
+      final photo = await ImagePicker().pickImage(
+        source: ImageSource.camera,
+        preferredCameraDevice: CameraDevice.rear,  // capture="environment" = rear
+      );
+      if (photo == null) return [];
+      return [Uri.file(photo.path).toString()];  // ← must be String, not Uri
+
+    case _FileSource.gallery:
+      final image = await ImagePicker().pickImage(source: ImageSource.gallery);
+      if (image == null) return [];
+      return [Uri.file(image.path).toString()];
+
+    case _FileSource.file:
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf'],
+      );
+      if (result == null || result.files.isEmpty) return [];
+      final path = result.files.single.path;
+      if (path == null) return [];
+      return [Uri.file(path).toString()];
+  }
+}
 ```
 
-`pubspec.yaml`:
-```yaml
-file_picker: ^8.x
-# or image_picker: ^1.x for camera-only
-```
+> **Critical:** `setOnShowFileSelector` callback must return `Future<List<String>>` — always call `.toString()` on `Uri.file(path)`. Returning `List<Uri>` compiles silently but the WebView receives no file.
 
-For camera capture specifically, also request the camera permission at runtime:
-```dart
-await Permission.camera.request();
-```
+> **Why `acceptTypes.any()` not `.contains('image/*')`:** `acceptTypes` is a `List<String>`; a web input with `accept="image/*,application/pdf"` sends `['image/*', 'application/pdf']`. Use `.any((t) => t.startsWith('image/'))` to handle both `'image/*'` and specific MIME types like `'image/jpeg'`.
+
+No web app changes needed. The standard HTML `<input type="file">` API works identically inside the WebView once this is configured.
 
 ---
 
@@ -555,6 +617,13 @@ Push Notifications
   ☐ / ✅  POST_NOTIFICATIONS permission declared + requested at runtime
   ☐ / ✅  FCM token injected into web app after auth
   ☐ / ✅  onTokenRefresh handled
+
+Camera / File Upload
+  ☐ / ✅  CAMERA permission in AndroidManifest.xml
+  ☐ / ✅  image_picker + file_picker in pubspec.yaml (both needed if app accepts images AND PDFs)
+  ☐ / ✅  setOnShowFileSelector registered on AndroidWebViewController
+  ☐ / ✅  Callback returns List<String> — paths converted with .toString(), not left as Uri
+  ☐ / ✅  Permission.camera requested at runtime before opening camera
 ```
 
 ---
